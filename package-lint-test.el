@@ -443,6 +443,41 @@ Alternatively, depend on (emacs \"24.3\") or greater, in which cl-lib is bundled
   (should (equal '() (package-lint-test--run "(let* ((seq-length '(foo))))")))
   (should (equal '() (package-lint-test--run "(let* (bar (seq-length '(foo))))"))))
 
+(ert-deftest package-lint-test-distinguishes-rx-forms-from-function-calls ()
+  (should (equal '() (package-lint-test--run "(rx (or \"a\" (not (any \"b\"))))")))
+  (should (equal '() (package-lint-test--run "( ;; comment\n rx (any \"a-z\"))")))
+  (let ((requires ";; Package-Requires: ((emacs \"27.1\"))\n"))
+    (should (equal '() (package-lint-test--run (concat requires "(rx-define foo (any \"a-z\"))"))))
+    (should (equal '() (package-lint-test--run
+                        (concat requires "(rx-let ((foo (any \"a-z\"))) (rx foo))"))))
+    (should (equal '() (package-lint-test--run
+                        (concat requires "(when-let (foo (rx (any \"a-z\"))) foo)"))))
+    (should
+     (equal
+      '((7 21 error "You should depend on (emacs \"31.1\") or the compat package if you need `any'."))
+      (package-lint-test--run
+       (concat requires "(rx-let ((foo \"a\")) (any #'identity '(nil)))"))))))
+
+(ert-deftest package-lint-test-checks-lisp-code-in-rx-forms ()
+  (dolist (contents '("(rx (literal (window-resize foobar)))"
+                      ;; Variables and clauses named `rx' are not `rx' forms
+                      "(let ((rx (window-resize foobar))) rx)"
+                      "(cond (rx (window-resize foobar)))"))
+    (should
+     (equal
+      '("You should depend on (emacs \"24.1\") if you need `window-resize'.")
+      (mapcar #'cl-fourth (package-lint-test--run contents))))))
+
+(ert-deftest package-lint-test-checks-rx-macros-themselves ()
+  (should
+   (equal
+    '((6 1 error "You should depend on (emacs \"27.1\") if you need `rx-let'."))
+    (package-lint-test--run "(rx-let ((foo \"a\")) (rx foo))")))
+  (should
+   (equal
+    '((6 1 error "You should depend on (emacs \"27.1\") if you need `rx-define'."))
+    (package-lint-test--run "(rx-define foo \"a\")"))))
+
 (ert-deftest package-lint-test-error-new-backported-functions ()
   (should
    (equal
