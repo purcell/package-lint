@@ -625,6 +625,72 @@ CALLBACK."
                     (looking-at binding-pat))))))
       (scan-error nil))))
 
+(defun package-lint--list-head (open)
+  "Return the head symbol of the list starting at OPEN, or nil."
+  (save-excursion
+    (goto-char (1+ open))
+    (forward-comment (buffer-size))
+    (let ((start (point)))
+      (skip-syntax-forward "w_")
+      (unless (= start (point))
+        (intern (buffer-substring-no-properties start (point)))))))
+
+(defun package-lint--is-binding-or-clause (parens)
+  "Return non-nil if the list at (car PARENS) is a variable binding or clause.
+PARENS are the starts of the list and its enclosing lists, innermost first."
+  (let ((parent-head (and (nth 1 parens) (package-lint--list-head (nth 1 parens)))))
+    (or (memq parent-head '( cond pcase pcase-exhaustive cl-case cl-ecase cl-typecase
+                             cl-etypecase dolist dotimes if-let when-let))
+        ;; One binding in the binding list of a let-like form
+        (and (nth 2 parens)
+             (null parent-head)
+             (memq (package-lint--list-head (nth 2 parens))
+                   '( let let* letrec dlet named-let if-let if-let* when-let when-let*
+                      and-let* while-let pcase-let pcase-let* cl-flet cl-flet*
+                      cl-labels cl-macrolet cl-letf cl-letf*))))))
+
+(defun package-lint--is-in-rx-form ()
+  "Return non-nil if point is on a symbol inside an `rx' form.
+Such symbols are `rx' constructs like `any', not function calls."
+  (condition-case _
+      (save-excursion
+        (save-match-data
+          (let (;; Position of enclosing parens, innermost first
+                (parens (reverse (nth 9 (syntax-ppss))))
+                (symbol-pos (point)))
+            ;; If the symbol is in call position, skip its own call,
+            ;; so that we only examine the surrounding call context
+            (when (and parens
+                       (= symbol-pos
+                          (save-excursion
+                            (goto-char (1+ (car parens)))
+                            (forward-comment (buffer-size))
+                            (point))))
+              (setq symbol-pos (pop parens)))
+            ;; Walk up the parens until we find a form to decide if
+            ;; the symbol at point is part of an `rx' macro.  INNER is
+            ;; the start of the sexp that we are walking up from.
+            (cl-loop for (inner . tail) on (cons symbol-pos parens)
+                     while tail
+                     for open = (car tail)
+                     for head = (package-lint--list-head open)
+                     ;; These `rx' constructs contain Lisp code
+                     if (memq head '(literal regexp regex eval))
+                     return nil
+                     ;; If the symbol is in an `rx' / `rx-define' and
+                     ;; they are not used as variable names
+                     if (and (memq head '(rx rx-define))
+                             (not (package-lint--is-binding-or-clause tail)))
+                     return t
+                     ;; If the symbol is in a binding of an `rx-let'
+                     if (and (eq head 'rx-let)
+                             (progn (goto-char (1+ open))
+                                    (forward-sexp 2)
+                                    (backward-sexp)
+                                    (= (point) inner)))
+                     return t))))
+    (scan-error nil)))
+
 (defun package-lint--check-version-regexp-list (valid-deps prefix symbol-regexp type)
   "Warn if symbols matched by SYMBOL-REGEXP are unavailable in the target Emacs.
 The target Emacs version is taken from VALID-DEPS, which are the
@@ -667,7 +733,8 @@ type of the symbol, either FUNCTION or FEATURE."
                                                   (cadr matching-dep))))
                         (and (eq type 'function)
                              (or (package-lint--seen-fboundp-check-for sym)
-                                 (package-lint--is-a-let-binding)))
+                                 (package-lint--is-a-let-binding)
+                                 (package-lint--is-in-rx-form)))
                         ;; This is itself a core lib in ELPA
                         (and (eq type 'function) prefix
                              (string-prefix-p (format "%s-" prefix) sym)))
